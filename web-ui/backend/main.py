@@ -13,8 +13,12 @@ import sys
 from dotenv import load_dotenv
 import importlib.util
 
-# Load environment variables
+# Load environment variables — must happen before any module imports
 load_dotenv(dotenv_path="../../.env")
+
+# Hard-set the SmartFactory ingest endpoint so it survives subprocess spawning
+# (uvicorn --reload may spawn workers that don't inherit os.environ changes)
+os.environ.setdefault("SMARTLLMOPS_HTTP_ENDPOINT", "http://localhost:8002/ingest")
 
 # Add parent directory to path to import examples
 sys.path.append("../..")
@@ -28,7 +32,16 @@ app = FastAPI(
 # Configure CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://localhost:5175",
+        "http://localhost:5176",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+        "http://127.0.0.1:5175",
+        "http://127.0.0.1:5176",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -60,13 +73,18 @@ class APIResponse(BaseModel):
     error: Optional[str] = None
 
 
-# Helper function to load modules dynamically
+# Module cache — each module is loaded and executed only once
+_module_cache: Dict[str, Any] = {}
+
 def load_module(module_name: str, file_path: str):
-    """Dynamically load a Python module"""
+    """Dynamically load a Python module (cached after first load)."""
+    if module_name in _module_cache:
+        return _module_cache[module_name]
     spec = importlib.util.spec_from_file_location(module_name, file_path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
+    _module_cache[module_name] = module
     return module
 
 
@@ -305,29 +323,29 @@ async def final_project(request: FinalProjectRequest):
     Final Project: AI Research Assistant
     Complete application combining all concepts
     """
+    import threading
+
     try:
         ai_research = load_module(
             "ai_research_assistant",
             "../../final_project/ai_research_assistant.py"
         )
-        
+
         app_graph = ai_research.create_research_assistant()
-        
-        initial_state = {
-            "question": request.question,
-            "complexity": "",
-            "research_plan": "",
-            "research_findings": "",
-            "analysis": "",
-            "final_report": "",
-            "human_feedback": "",
-            "approved": False,
-            "messages": [],
-            "iteration": 0
-        }
-        
-        final_state = app_graph.invoke(initial_state)
-        
+
+        # research() handles tracing start/export and returns final graph state
+        final_state = ai_research.research(app_graph, request.question)
+
+        # Flush telemetry queue before returning so the trace reaches the backend
+        tracer = getattr(ai_research, "tracer", None)
+        if tracer and getattr(tracer, "telemetry", None):
+            flush_done = threading.Event()
+            def _flush():
+                tracer.telemetry.queue.join()
+                flush_done.set()
+            threading.Thread(target=_flush, daemon=True).start()
+            flush_done.wait(timeout=8.0)  # wait at most 8 s
+
         return APIResponse(
             success=True,
             data={
@@ -345,4 +363,5 @@ async def final_project(request: FinalProjectRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    # Port 8001 may be used by another app — using 8003 to avoid conflicts.
+    uvicorn.run("main:app", host="0.0.0.0", port=8003, reload=True)

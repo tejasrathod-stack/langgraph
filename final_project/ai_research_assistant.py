@@ -17,6 +17,7 @@ This is a production-ready research assistant that can:
 """
 
 import os
+import time
 from typing import TypedDict, Annotated, Literal
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
@@ -24,9 +25,29 @@ from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
+import smartllmops
 
 # Load environment variables
 load_dotenv()
+
+# ============================================================================
+# SMARTLLMOPS TRACER INIT
+# ============================================================================
+
+tracer = smartllmops.init(
+    application_name="LangGraph_Research_Assistant",
+    environment="dev",
+    tags={"agent_type": "graph", "framework": "langgraph"},
+)
+
+def _traced(func, span_type: str, span_name: str):
+    """Wraps a LangGraph node function with a smartllmops span."""
+    def wrapper(state):
+        if tracer:
+            return tracer.trace(name=span_name, span_type=span_type)(func)(state)
+        return func(state)
+    wrapper.__name__ = func.__name__
+    return wrapper
 
 # ============================================================================
 # STEP 1: Define Tools
@@ -373,14 +394,14 @@ def create_research_assistant():
     
     graph = StateGraph(ResearchState)
     
-    # Add all nodes
-    graph.add_node("classify", classify_task)
-    graph.add_node("quick_answer", quick_answer)
-    graph.add_node("planner", planner_agent)
-    graph.add_node("researcher", researcher_agent)
-    graph.add_node("analyzer", analyzer_agent)
-    graph.add_node("writer", writer_agent)
-    graph.add_node("approval", approval_node)
+    # Add all nodes — each wrapped with a smartllmops span
+    graph.add_node("classify",    _traced(classify_task,    "intent-classification", "classify-task"))
+    graph.add_node("quick_answer",_traced(quick_answer,     "llm",                   "quick-answer"))
+    graph.add_node("planner",     _traced(planner_agent,    "planner",               "research-planner"))
+    graph.add_node("researcher",  _traced(researcher_agent, "tool",                  "web-researcher"))
+    graph.add_node("analyzer",    _traced(analyzer_agent,   "chain",                 "data-analyzer"))
+    graph.add_node("writer",      _traced(writer_agent,     "llm",                   "report-writer"))
+    graph.add_node("approval",    _traced(approval_node,    "agent",                 "human-approval"))
     
     # Build the flow
     graph.add_edge(START, "classify")
@@ -426,7 +447,7 @@ def research(app, question: str):
     print("=" * 70)
     print(f"❓ Question: {question}")
     print("=" * 70)
-    
+
     initial_state = {
         "question": question,
         "complexity": "",
@@ -439,16 +460,58 @@ def research(app, question: str):
         "messages": [],
         "iteration": 0
     }
-    
+
     print("\n🔄 Starting research assistant...\n")
-    
-    final_state = app.invoke(initial_state)
-    
+
+    start_ms = int(time.time() * 1000)
+    if tracer:
+        tracer.start_trace()
+
+    escalated = False
+    status = "success"
+    try:
+        final_state = app.invoke(initial_state)
+    except Exception as e:
+        print(f"❌ Graph execution failed: {e}")
+        final_state = {**initial_state, "final_report": "", "approved": False}
+        escalated = True
+        status = "failure"
+
+    end_ms = int(time.time() * 1000)
+
+    # Determine trace name and escalation from final graph state
+    complexity = final_state.get("complexity", "unknown")
+    approved   = final_state.get("approved", False)
+    if not final_state.get("final_report"):
+        escalated = True
+
+    if escalated:
+        trace_name = "research-failed"
+    elif complexity == "simple":
+        trace_name = "simple-qa"
+    else:
+        trace_name = "research-completed"
+
+    if tracer:
+        tracer.export_trace(
+            output={
+                "output": final_state.get("final_report", ""),
+                "trace_name": trace_name,
+            },
+            query=question,
+            session_id="langgraph-session",
+            user_id="langgraph-user",
+            timestamp=start_ms,
+        )
+        print(f"\n📡 Trace sent → backend | trace_name={trace_name} | escalated={escalated}")
+
     print("\n" + "=" * 70)
     print("✅ Research Complete!")
     print("=" * 70)
-    print(final_state["final_report"])
+    print(final_state.get("final_report", "(no report generated)"))
     print("=" * 70 + "\n")
+
+    return final_state
 
 
 def main():
@@ -496,3 +559,7 @@ if __name__ == "__main__":
         print("Please create a .env file with your OpenAI API key")
     else:
         main()
+        # Wait for the async telemetry queue to flush before exiting
+        if tracer:
+            tracer.telemetry.queue.join()
+            print("\n✅ All traces flushed to backend.")

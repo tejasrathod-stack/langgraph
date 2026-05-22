@@ -4,10 +4,11 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
     plugins: [react()],
     server: {
-        port: 5173,
+        port: 5175,
+        strictPort: false,   // auto-increment if 5175 is somehow taken
         proxy: {
             '/api': {
-                target: 'http://localhost:8000',
+                target: 'http://localhost:8003',
                 changeOrigin: true
             }
         }
